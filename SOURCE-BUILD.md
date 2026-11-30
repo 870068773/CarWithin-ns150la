@@ -15,6 +15,8 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
 
 源码不包含配件认证身份、私钥或证书。没有身份仍可编译，但实际本机 CarPlay 连接需要有效身份。可把自己的 `certificate.p7b`、`leaf.cer`、`private.x963` 放到 `App/BundledIdentity/` 后重新生成工程，或通过 `Documents/IdentityImport` 导入 Keychain。安装包沿用先前公开 IPA 已有的认证资源；这些资源不包含在源码附件，也不属于代码许可证的授权范围。内置文件可以从安装包提取，不应视为不可导出的秘密。
 
+本仓库公开分发的安装包不带身份。要用 GitHub Actions 产出带身份的包，只能在仓库为私有状态时手动触发并勾选 `with_identity`，且这类构建不会发布到 Releases。提取与导入步骤见 [`docs/自备认证身份.md`](docs/自备认证身份.md)，配套脚本为 `Tools/extract-identity.ps1`（Windows）与 `Tools/extract-identity.sh`（macOS/Linux）。
+
 English: use the same source revision and bundled resources. Run the commands above for an unsigned arm64 Release build, or configure your own team and bundle identifier for device signing. Accessory credentials and Apple signing material are excluded. The project can compile without credentials, but a working CarPlay session requires a valid accessory identity. Local identity resources can be staged before running the generator; they must not be committed to a public repository.
 
 The combined distribution is AGPL-3.0-only. See `LICENSE`, `THIRD_PARTY_NOTICES.txt`, `LICENSES`, `ThirdParty`, `App/KCP-LICENSE.txt` and `App/ANTBMS-LICENSE.txt`.

@@ -13,6 +13,11 @@ on:
         description: "自定义 Bundle ID（留空则用默认值）"
         required: false
         default: ""
+      with_identity:
+        description: "注入配件认证身份（仅仓库为私有状态时可用，产出的包不可发布）"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -26,19 +31,28 @@ jobs:
       - name: 检出源码
         uses: actions/checkout@v4
 
-      - name: 还原配件认证身份（可选）
+      - name: 还原配件认证身份（仅私有仓库、仅手动触发）
         # 本机 CarPlay 连接必须有配件认证身份，源码里不含这些文件，也不允许提交到公开仓库。
         # 做法：把 certificate.p7b / leaf.cer / private.x963 三个文件做 base64，存成仓库 Secret。
-        # 未配置 Secret 时跳过：产出仍可安装、界面可打开，但连仪表时会失败。
+        # 默认（推送到分支）不注入身份，产出的是可以被任何人下载的纯净包。
+        # 需要实车验证时才手动触发并勾选 with_identity；此时会先校验仓库仍是私有，公开状态下直接失败，
+        # 避免带身份私钥的包被上传到公开仓库的 artifact。
+        if: github.event.inputs.with_identity == 'true'
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           P7B_B64: ${{ secrets.BUNDLED_IDENTITY_P7B_B64 }}
           CER_B64: ${{ secrets.BUNDLED_IDENTITY_CER_B64 }}
           X963_B64: ${{ secrets.BUNDLED_IDENTITY_X963_B64 }}
         run: |
           set -euo pipefail
+          VIS=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.private')
+          if [ "$VIS" != "true" ]; then
+            echo "::error::仓库当前为公开状态，禁止注入配件认证身份。请先把仓库切回私有再手动构建。"
+            exit 1
+          fi
           if [ -z "${P7B_B64:-}" ] || [ -z "${CER_B64:-}" ] || [ -z "${X963_B64:-}" ]; then
-            echo "::warning::未配置认证身份 Secret，本次构建不含 BundledIdentity，实车连接会失败。"
-            exit 0
+            echo "::error::已请求注入认证身份，但三个 Secret 未配置完整，构建终止。"
+            exit 1
           fi
           mkdir -p App/BundledIdentity
           printf '%s' "$P7B_B64"  | base64 -d > App/BundledIdentity/certificate.p7b
@@ -100,16 +114,24 @@ jobs:
       - name: 发布到 Releases（长期可下载）
         # artifact 90 天会被清理，这里额外打一个 Release，ipa 永久挂在仓库 Releases 页
         # 每次构建用 run_number 生成独立 tag，历史版本互不覆盖
+        # 只发布不含配件认证身份的纯净包；注入过身份的构建一律不进 Release
+        if: github.event.inputs.with_identity != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_NUM: ${{ github.run_number }}
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          IPA=build/CarWithin-ns150la-unsigned.ipa
+          # 硬性校验：包里绝不能出现认证身份文件，否则拒绝发布
+          if unzip -l "$IPA" | grep -Eq 'certificate\.p7b|leaf\.cer|private\.x963'; then
+            echo "::error::检出配件认证身份文件，已阻止发布到公开 Release。"
+            exit 1
+          fi
           TAG="ns150la-build-${RUN_NUM}"
-          NOTES="GitHub 云端打包的未签名 ipa（分支 ns150la-clean，提交 ${SHA:0:7}）。安装需自行用 Sideloadly / AltStore 签名侧载。"
+          NOTES="GitHub 云端打包的未签名 ipa（分支 ns150la-clean，提交 ${SHA:0:7}）。不含配件认证身份，连仪表前需自行导入身份文件，见 docs/自备认证身份.md。安装需用 Sideloadly / AltStore 签名侧载。"
           gh release create "$TAG" \
-            build/CarWithin-ns150la-unsigned.ipa \
+            "$IPA" \
             --title "CarWithin ns150la build ${RUN_NUM}" \
             --notes "$NOTES" \
             --target "$SHA"
