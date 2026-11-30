@@ -27,6 +27,12 @@ final class PxcConnection: @unchecked Sendable {
         static let probe: UInt16 = 10930
     }
 
+    /// NS150LA 唤醒探测的重发间隔（秒）。
+    private static let wakeProbeInterval: TimeInterval = 2
+
+    /// 一轮会话等待仪表回连并完成协商的总窗口（秒），与 waitForNegotiation 的超时一致。
+    private static let negotiationTimeout: TimeInterval = 20
+
     private enum Command {
         static let channelControl: UInt32 = 0x10000
         static let channelData: UInt32 = 0x20000
@@ -79,6 +85,8 @@ final class PxcConnection: @unchecked Sendable {
     private var connectedPorts: Set<UInt16> = []
     /// 最近一次 10930 唤醒探测的失败原因；只用于把日志里的"探测失败"和"会话内部异常"分开。
     private var wakeProbeFailure: Error?
+    /// 本轮周期性唤醒探测已发起的累计次数（含成功那一次）。
+    private var wakeProbeAttempts = 0
 
     init(localIP: String, targetIP: String, phone: TailingPhoneInfo, dashboard: String,
          identityProvider: @escaping () throws -> TailingIdentity = TailingIdentity.load,
@@ -183,14 +191,9 @@ final class PxcConnection: @unchecked Sendable {
             // 三条通道里已经有通道回连上了，说明仪表已经被唤醒，不必再探测。
             log("\(dashboard) 已有通道回连，跳过 \(Port.probe) 唤醒探测")
         } else if variant == .ns150la {
-            do {
-                try probe()
-            } catch {
-                // 探测只是"叫醒仪表"：失败不代表 10922/10921/10920 不可用。
-                // 已建立的通道继续服务，这里只记录原因，不抛错、不断链。
-                condition.lock(); wakeProbeFailure = error; condition.unlock()
-                log("\(dashboard) 唤醒探测失败（\(error.localizedDescription)），不影响已建立的 \(Port.control)/\(Port.media)/\(Port.video) 通道，继续等待仪表回连")
-            }
+            // 唤醒探测改为后台周期性重发：不再在 start() 里连发 4 次后就静默等 20 秒。
+            // 探测失败只记日志，不抛错、不断链，start() 立即进入等待协商。
+            startPeriodicWakeProbe()
         } else {
             try probe()
         }
@@ -200,11 +203,16 @@ final class PxcConnection: @unchecked Sendable {
 
     /// 等待仪表回连并完成媒体协商；超时时把"唤醒探测失败"与"协商未完成"分开报告。
     private func waitForNegotiation() throws {
-        let deadline = Date().addingTimeInterval(20)
+        let deadline = Date().addingTimeInterval(Self.negotiationTimeout)
         condition.lock()
         defer { condition.unlock() }
         while !closed && failure == nil && (huid == nil || !configured || !mediaStarted || video == nil) {
             if !condition.wait(until: deadline) {
+                // 超时前把三项关键状态打出来：哪条通道回连过、媒体是否已开流、视频通道是否就位。
+                let portsText = connectedPorts.isEmpty ? "无" : connectedPorts.sorted().map { String($0) }.joined(separator: ",")
+                let videoText = video == nil ? "未建立" : "已建立"
+                let huidText = huid == nil ? "未确认" : "已确认"
+                log("\(dashboard) 等待协商超时（\(Int(Self.negotiationTimeout)) 秒）：connectedPorts=[\(portsText)]，mediaStarted=\(mediaStarted)，video=\(videoText)，configured=\(configured)，huid=\(huidText)，唤醒探测累计 \(wakeProbeAttempts) 次")
                 if let probeFailure = wakeProbeFailure {
                     throw TailingError.timeout("会话未建立：唤醒探测失败（\(probeFailure.localizedDescription)），请确认仪表停在「手机互联」页面并退出官方投屏")
                 }
@@ -243,6 +251,101 @@ final class PxcConnection: @unchecked Sendable {
             }
         }
         throw lastError ?? TailingError.timeout("探测仪表")
+    }
+
+    /// 单次 NS150LA 唤醒探测：成功返回（仪表已同意投屏），失败抛错由调用方记日志。
+    private func wakeProbeOnce(attempt: Int) throws {
+        let socket = try TailingSocket.create()
+        defer { socket.close() }
+        try socket.connect(localIP: localIP, remoteIP: targetIP, port: probePort, timeout: 2)
+        let body = try TailingProtocol.json(["phoneType": "Android", "packageName": variant.packageName ?? discoveryPackage ?? phone.package])
+        try socket.write(TailingProtocol.control(Command.probe, payload: body))
+        let reply = try TailingProtocol.readControl { try socket.readExactly($0, timeout: 2) }
+        let text = String(data: reply.payload, encoding: .utf8) ?? ""
+        log("\(dashboard) 唤醒探测#\(attempt) ← 0x\(String(format: "%08x", reply.command)) \(text)")
+        guard reply.command == Command.probeAck, try TailingProtocol.object(reply.payload)["status"] as? Bool == true else {
+            throw TailingError.protocolFailure("仪表拒绝了投屏探测：\(text)")
+        }
+        log("\(dashboard) 仪表同意投屏，正在等它回连 \(Port.control)/\(Port.media)/\(Port.video)")
+    }
+
+    /// NS150LA：在整个等待协商期间每 2 秒重发一次 10930 唤醒探测，直到通道建立或本轮窗口结束。
+    ///
+    /// 旧实现只在 start() 里连发 4 次（约 6 秒），探测相位被锁死在 iAP2 刚结束的那一小段窗口，
+    /// 仪表若晚于该窗口才进入可唤醒态就永远探不到（表现为每轮 27 秒、10930 全程失败）。
+    /// 这里把探测摊到整个窗口，仪表任何时候进入可唤醒态都能被撞上；任一通道出现立即停止。
+    private func startPeriodicWakeProbe() {
+        condition.lock()
+        wakeProbeAttempts = 0
+        let alreadyConnected = !connectedPorts.isEmpty
+        let closedNow = closed
+        condition.unlock()
+        if closedNow {
+            log("\(dashboard) 会话已关闭，跳过 \(Port.probe) 唤醒探测")
+            return
+        }
+        if alreadyConnected {
+            log("\(dashboard) 已有通道回连，跳过 \(Port.probe) 唤醒探测")
+            return
+        }
+        log("\(dashboard) 开始周期性 \(Port.probe) 唤醒探测：每 \(Int(Self.wakeProbeInterval)) 秒一次，本轮窗口 \(Int(Self.negotiationTimeout)) 秒，任一通道回连即停止")
+        let windowDeadline = Date().addingTimeInterval(Self.negotiationTimeout + Self.wakeProbeInterval)
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            var attempt = 0
+            while true {
+                condition.lock()
+                let shouldStop = closed || failure != nil || !connectedPorts.isEmpty
+                let openPorts = connectedPorts.sorted().map { String($0) }.joined(separator: ",")
+                condition.unlock()
+                if shouldStop {
+                    log("\(dashboard) 唤醒探测停止（累计 \(attempt) 次）：已连接通道 [\(openPorts)]")
+                    return
+                }
+                if Date() > windowDeadline {
+                    log("\(dashboard) 唤醒探测达到本轮 \(Int(Self.negotiationTimeout)) 秒窗口上限，累计 \(attempt) 次后停止；等待下一轮重连再试")
+                    return
+                }
+                attempt += 1
+                condition.lock()
+                wakeProbeAttempts = attempt
+                condition.unlock()
+                let startedAt = Date()
+                do {
+                    try wakeProbeOnce(attempt: attempt)
+                    return
+                } catch {
+                    let openNow = connectedPortSnapshot()
+                    if !openNow.isEmpty {
+                        // 本轮探测还没走完，仪表已经回连成功：这次失败只是撞在仪表切走 10930 之后，
+                        // 不该覆盖 wakeProbeFailure，也不该污染失败日志。
+                        log("\(dashboard) 唤醒探测第 \(attempt) 次未完成，但通道 [\(openNow)] 已回连，停止探测")
+                        return
+                    }
+                    condition.lock(); wakeProbeFailure = error; condition.unlock()
+                    log("\(dashboard) 唤醒探测第 \(attempt) 次失败：\(Self.wakeProbeDetail(error))｜本地 \(localIP) → 目标 \(targetIP):\(probePort)｜已连接通道 [\(openNow)]｜累计 \(attempt) 次")
+                    if let tailing = error as? TailingError, case .system(_, let code) = tailing, code == EPERM {
+                        log("系统拒绝访问局域网（EPERM）。请到 iPhone「设置 → 隐私与安全性 → 本地网络」把 CarWithin 打开后重试。")
+                    }
+                }
+                // 固定节拍：单次探测耗时不足 2 秒就补足间隔，超时则立刻进入下一次。
+                let remain = Self.wakeProbeInterval - Date().timeIntervalSince(startedAt)
+                if remain > 0 { Thread.sleep(forTimeInterval: remain) }
+            }
+        }
+    }
+
+    /// 已回连通道的快照文本（空字符串表示还没有通道回连）；调用方不得持有 condition 锁。
+    private func connectedPortSnapshot() -> String {
+        condition.lock(); defer { condition.unlock() }
+        return connectedPorts.sorted().map { String($0) }.joined(separator: ",")
+    }
+
+    /// 唤醒探测失败的详细原因：把 errno 数字显式带出来，便于与仪表侧端口状态对账。
+    private static func wakeProbeDetail(_ error: Error) -> String {
+        if let tailing = error as? TailingError, case .system(let operation, let code) = tailing {
+            return "\(tailing.localizedDescription)（errno=\(code)，动作=\(operation)）"
+        }
+        return error.localizedDescription
     }
 
     // MARK: - 反向连接
