@@ -74,6 +74,11 @@ final class PxcConnection: @unchecked Sendable {
     private var pendingFrameRequests = 0
     private var negotiated = MediaSize(width: 800, height: 384, fps: 30)
     private var framesSent = 0
+    /// 已回连并正在服务的通道端口。NS150LA 用它判断 10930 唤醒探测还有没有必要，
+    /// 以及重连时能否直接复用主控（10922）会话。
+    private var connectedPorts: Set<UInt16> = []
+    /// 最近一次 10930 唤醒探测的失败原因；只用于把日志里的"探测失败"和"会话内部异常"分开。
+    private var wakeProbeFailure: Error?
 
     init(localIP: String, targetIP: String, phone: TailingPhoneInfo, dashboard: String,
          identityProvider: @escaping () throws -> TailingIdentity = TailingIdentity.load,
@@ -142,6 +147,13 @@ final class PxcConnection: @unchecked Sendable {
     }
 
     func start() throws {
+        // NS150LA：主控通道 10922 还在服务时，仪表不会再接受 10930 探测（连接被拒 61），
+        // 此时直接复用现有会话，避免"探测失败 → 掐断会话 → 再探测"的死循环。
+        if variant == .ns150la, hasLiveSession {
+            log("\(dashboard) 主控通道 \(Port.control) 仍在线，跳过监听与 \(Port.probe) 唤醒探测，直接复用现有会话")
+            try waitForNegotiation()
+            return
+        }
         if discoversEasyConn {
             // The NS150LA hotspot uses the fixed PXC probe port without mDNS.
             if variant == .standard, let endpoint = EasyConnDiscovery.find(expected: targetIP.isEmpty ? nil : targetIP) {
@@ -167,13 +179,35 @@ final class PxcConnection: @unchecked Sendable {
         }
         log("\(dashboard) TCP 已监听 \(localIP):\(Port.control)/\(Port.media)/\(Port.video)，正在探测仪表")
 
-        try probe()
+        if variant == .ns150la, hasAnyLiveChannel {
+            // 三条通道里已经有通道回连上了，说明仪表已经被唤醒，不必再探测。
+            log("\(dashboard) 已有通道回连，跳过 \(Port.probe) 唤醒探测")
+        } else if variant == .ns150la {
+            do {
+                try probe()
+            } catch {
+                // 探测只是"叫醒仪表"：失败不代表 10922/10921/10920 不可用。
+                // 已建立的通道继续服务，这里只记录原因，不抛错、不断链。
+                condition.lock(); wakeProbeFailure = error; condition.unlock()
+                log("\(dashboard) 唤醒探测失败（\(error.localizedDescription)），不影响已建立的 \(Port.control)/\(Port.media)/\(Port.video) 通道，继续等待仪表回连")
+            }
+        } else {
+            try probe()
+        }
 
+        try waitForNegotiation()
+    }
+
+    /// 等待仪表回连并完成媒体协商；超时时把"唤醒探测失败"与"协商未完成"分开报告。
+    private func waitForNegotiation() throws {
         let deadline = Date().addingTimeInterval(20)
         condition.lock()
         defer { condition.unlock() }
         while !closed && failure == nil && (huid == nil || !configured || !mediaStarted || video == nil) {
             if !condition.wait(until: deadline) {
+                if let probeFailure = wakeProbeFailure {
+                    throw TailingError.timeout("会话未建立：唤醒探测失败（\(probeFailure.localizedDescription)），请确认仪表停在「手机互联」页面并退出官方投屏")
+                }
                 throw TailingError.timeout("仪表未完成媒体协商，请确认仪表停在「手机互联」页面并退出官方投屏")
             }
         }
@@ -200,7 +234,8 @@ final class PxcConnection: @unchecked Sendable {
                 return
             } catch {
                 lastError = error
-                log("\(dashboard) 探测仪表\(targetIP):\(Port.probe) 第 \(attempt) 次失败：\(error.localizedDescription)")
+                let probeLabel = variant == .ns150la ? "唤醒探测" : "探测"
+                log("\(dashboard) \(probeLabel)仪表\(targetIP):\(Port.probe) 第 \(attempt) 次失败：\(error.localizedDescription)")
                 if let tailing = error as? TailingError, case .system(_, let code) = tailing, code == EPERM {
                     log("系统拒绝访问局域网（EPERM）。请到 iPhone「设置 → 隐私与安全性 → 本地网络」把 CarWithin 打开后重试。")
                 }
@@ -217,6 +252,10 @@ final class PxcConnection: @unchecked Sendable {
             while true {
                 let socket = try tracked(server.accept(remoteIP: targetIP))
                 log("\(dashboard) ★ 仪表回连 TCP\(port)（来自 \(targetIP)）")
+                condition.lock()
+                connectedPorts.insert(port)
+                condition.broadcast()
+                condition.unlock()
                 if port == Port.video {
                     condition.lock()
                     if video == nil && !closed { video = socket; condition.broadcast() }
@@ -236,6 +275,12 @@ final class PxcConnection: @unchecked Sendable {
     }
 
     private func serve(_ socket: TailingSocket, port: UInt16) {
+        defer {
+            condition.lock()
+            connectedPorts.remove(port)
+            condition.broadcast()
+            condition.unlock()
+        }
         do {
             if port == Port.control {
                 var readingHeader = true
@@ -261,7 +306,7 @@ final class PxcConnection: @unchecked Sendable {
         } catch {
             if let tailing = error as? TailingError, case .closed = tailing,
                variant != .ns150la || port != Port.video || isClosed { return }
-            if !isClosed { log("\(dashboard) TCP\(port) 链路中断：\(error.localizedDescription)") }
+            if !isClosed { log("\(dashboard) 会话内部异常：TCP\(port) 链路中断（\(error.localizedDescription)）") }
             fail(error)
         }
     }
@@ -471,6 +516,30 @@ final class PxcConnection: @unchecked Sendable {
     }
 
     private var isClosed: Bool { condition.lock(); defer { condition.unlock() }; return closed }
+
+    /// 主控通道（10922）是否仍在服务。NS150LA 重连时用它决定能否跳过 10930 唤醒探测。
+    var hasLiveSession: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return !closed && connectedPorts.contains(Port.control)
+    }
+
+    /// 是否已有任意一条回连通道在服务（10922/10921/10920）。
+    var hasAnyLiveChannel: Bool {
+        condition.lock(); defer { condition.unlock() }
+        return !closed && !connectedPorts.isEmpty
+    }
+
+    /// 把失败归类成「唤醒探测失败」或「会话内部异常」，避免真实原因被 10930 探测错误覆盖。
+    func failureDescription(_ error: Error) -> String {
+        condition.lock()
+        let probeFailure = wakeProbeFailure
+        let anyChannel = !closed && !connectedPorts.isEmpty
+        condition.unlock()
+        if !anyChannel, probeFailure != nil {
+            return "唤醒探测失败（\(error.localizedDescription)）"
+        }
+        return "会话内部异常（\(error.localizedDescription)）"
+    }
 
     func checkHealth() throws {
         condition.lock()
