@@ -14,6 +14,9 @@ on:
         required: false
         default: ""
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-26
@@ -93,3 +96,21 @@ jobs:
           path: build/CarWithin-ns150la-unsigned.ipa
           if-no-files-found: error
           retention-days: 90
+
+      - name: 发布到 Releases（长期可下载）
+        # artifact 90 天会被清理，这里额外打一个 Release，ipa 永久挂在仓库 Releases 页
+        # 每次构建用 run_number 生成独立 tag，历史版本互不覆盖
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_NUM: ${{ github.run_number }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          TAG="ns150la-build-${RUN_NUM}"
+          NOTES="GitHub 云端打包的未签名 ipa（分支 ns150la-clean，提交 ${SHA:0:7}）。安装需自行用 Sideloadly / AltStore 签名侧载。"
+          gh release create "$TAG" \
+            build/CarWithin-ns150la-unsigned.ipa \
+            --title "CarWithin ns150la build ${RUN_NUM}" \
+            --notes "$NOTES" \
+            --target "$SHA"
+          echo "Release URL: $(gh release view "$TAG" --json url -q .url)"
