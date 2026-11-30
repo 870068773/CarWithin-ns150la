@@ -60,7 +60,7 @@ jobs:
           INPUT_BUNDLE_ID: ${{ github.event.inputs.bundle_id }}
         run: |
           set -euo pipefail
-          BUNDLE_ID="${INPUT_BUNDLE_ID:-com.hanlinzhou.SameDeviceCarPlayPoC}"
+          BUNDLE_ID="${INPUT_BUNDLE_ID:-com.hanlinzhou.SameDeviceCarPlayPoC.ns150la}"
           echo "Bundle ID = $BUNDLE_ID"
 
           xcodebuild \
