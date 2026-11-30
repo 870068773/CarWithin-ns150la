@@ -1,0 +1,95 @@
+name: build-ipa
+
+# 目的：在 GitHub 托管的 macOS 上把本分支编译成"未签名 ipa"，供 Windows 侧直接下载。
+# 为什么必须这样：CarWithin 是 Swift + Xcode 工程，只有 macOS 能编译；Windows 上没有 Xcode。
+# 产物不含任何签名材料，签名与安装由你在自己的 iOS 设备上用 Sideloadly / AltStore 完成。
+
+on:
+  push:
+    branches: [ns150la-clean]
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "自定义 Bundle ID（留空则用默认值）"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 40
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 还原配件认证身份（可选）
+        # 本机 CarPlay 连接必须有配件认证身份，源码里不含这些文件，也不允许提交到公开仓库。
+        # 做法：把 certificate.p7b / leaf.cer / private.x963 三个文件做 base64，存成仓库 Secret。
+        # 未配置 Secret 时跳过：产出仍可安装、界面可打开，但连仪表时会失败。
+        env:
+          P7B_B64: ${{ secrets.BUNDLED_IDENTITY_P7B_B64 }}
+          CER_B64: ${{ secrets.BUNDLED_IDENTITY_CER_B64 }}
+          X963_B64: ${{ secrets.BUNDLED_IDENTITY_X963_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${P7B_B64:-}" ] || [ -z "${CER_B64:-}" ] || [ -z "${X963_B64:-}" ]; then
+            echo "::warning::未配置认证身份 Secret，本次构建不含 BundledIdentity，实车连接会失败。"
+            exit 0
+          fi
+          mkdir -p App/BundledIdentity
+          printf '%s' "$P7B_B64"  | base64 -d > App/BundledIdentity/certificate.p7b
+          printf '%s' "$CER_B64"  | base64 -d > App/BundledIdentity/leaf.cer
+          printf '%s' "$X963_B64" | base64 -d > App/BundledIdentity/private.x963
+          ls -l App/BundledIdentity
+
+      - name: 生成 Xcode 工程
+        # 上游工程文件由脚本生成，App/ 下新增文件必须先跑这一步才会进入编译阶段
+        run: python3 Tools/generate_project.py
+
+      - name: 协议冒烟测试
+        # 只跑与本次改动相关的两组；失败不阻断打包，但会在日志里标红，用于排查逻辑回归
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          bash Tools/test_tailing.sh
+          bash Tools/test_motorcycle.sh
+
+      - name: 编译未签名 ipa
+        env:
+          INPUT_BUNDLE_ID: ${{ github.event.inputs.bundle_id }}
+        run: |
+          set -euo pipefail
+          BUNDLE_ID="${INPUT_BUNDLE_ID:-com.hanlinzhou.SameDeviceCarPlayPoC}"
+          echo "Bundle ID = $BUNDLE_ID"
+
+          xcodebuild \
+            -project TDSCarKit.xcodeproj \
+            -scheme TDSCarKit \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            -derivedDataPath build/source \
+            -archivePath build/TDSCarKit.xcarchive \
+            archive
+
+          APP="build/TDSCarKit.xcarchive/Products/Applications/TDSCarKit.app"
+          test -d "$APP"
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build
+          zip -qry CarWithin-ns150la-unsigned.ipa Payload
+          ls -lh CarWithin-ns150la-unsigned.ipa
+
+      - name: 上传 ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-ns150la-unsigned-ipa
+          path: build/CarWithin-ns150la-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 90
