@@ -6,7 +6,7 @@ import Foundation
 /// 这里只放"参数"，不放协议逻辑；协议实现在 `PxcConnection` 的 `variant == .ns150la` 分支，
 /// 独立身份在 `NS150LAIdentity`。改动画质/帧率/包名只需要动本文件，不会碰到握手代码。
 ///
-/// 参数基线来自上游 PR #105（作者 yin8086，实车 SDH-C961FB 单次 5 分 23 秒 / 6780 帧）：
+/// 参数基线来自上游 PR #105（作者 yin8086，实车 SDH-XXXXXX 单次 5 分 23 秒 / 6780 帧）：
 /// 仪表协商出的投屏区域是 448×384，此处取 2 倍画布编码后再由仪表缩放。
 enum NS150LAProfile {
     // MARK: - 编码画布与画质
@@ -30,7 +30,7 @@ enum NS150LAProfile {
 
     // MARK: - 连接与握手
 
-    /// 仪表热点名前缀，完整热点名形如 `DIRECT-go-SDH-8279F8`，后缀 3 字节取自仪表 MAC。
+    /// 仪表热点名前缀，完整热点名形如 `DIRECT-go-SDH-XXXXXX`，后缀 3 字节取自仪表 MAC。
     /// 仅用于界面提示与自检，代码不依赖具体后缀。
     static let hotspotPrefix = "DIRECT-go-SDH-"
 
